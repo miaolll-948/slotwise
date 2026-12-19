@@ -41,6 +41,8 @@ def _bounded_int(text):
 
 
 def _finite_float(text):
+    if len(text) > 400:
+        raise SlotwiseError("invalid_json", "number literal is too large")
     value = float(text)
     if value != value or value in (float("inf"), float("-inf")):
         raise SlotwiseError("invalid_json", "number is outside the finite range")
@@ -51,7 +53,11 @@ def _check_depth(value, depth=0):
     if depth > MAX_DEPTH:
         raise SlotwiseError("invalid_json", "JSON nesting is too deep")
     if isinstance(value, dict):
-        for item in value.values():
+        for key, item in value.items():
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in key):
+                raise SlotwiseError(
+                    "invalid_json", "string contains a lone surrogate"
+                )
             _check_depth(item, depth + 1)
     elif isinstance(value, list):
         for item in value:

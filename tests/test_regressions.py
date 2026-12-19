@@ -228,3 +228,77 @@ class LimitsAndExamples(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewerRoundTwo(unittest.TestCase):
+    def test_one_off_gap_and_fold_outside_window_are_clipped(self):
+        for busy in (
+            {"start": "2026-03-08T02:30", "end": "2026-03-08T03:30"},
+            {"start": "2026-11-01T01:30", "end": "2026-11-01T02:30"},
+        ):
+            req = request()
+            req["participants"][0]["busy"] = [busy]
+            self.assertTrue(solve(req)["slots"])
+
+    def test_weekly_buffer_reach_pulls_occurrence_into_window(self):
+        # Weekly Mon 09:00-10:00 EST = 14:00-15:00Z; window starts
+        # 15:30Z, buffer 60 reaches 16:00Z, so no 60-min slot at
+        # 15:30 and the first slot is 16:00Z.
+        req = request(
+            window={"start": "2026-12-21T15:30:00Z",
+                    "end": "2026-12-21T18:00:00Z"},
+            buffer_minutes=60,
+            participants=[{
+                "name": "Ana", "tz": "America/New_York",
+                "weekly": [{"weekday": "MO", "start": "09:00",
+                            "end": "10:00"}],
+            }],
+        )
+        self.assertEqual(solve(req)["slots"][0]["start"],
+                         "2026-12-21T16:00:00Z")
+
+    def test_weekly_collapse_narrow_window_not_silently_dropped(self):
+        req = request(
+            window={"start": "2026-03-08T07:00:00Z",
+                    "end": "2026-03-08T07:30:00Z"},
+            duration_minutes=30,
+            gap_policy="shift_forward",
+            participants=[{
+                "name": "Ana", "tz": "America/New_York",
+                "weekly": [{"weekday": "SU", "start": "02:30",
+                            "end": "03:00"}],
+            }],
+        )
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+
+    def test_year_one_output_is_zero_padded(self):
+        req = request(
+            window={"start": "0001-01-01T00:00:00Z",
+                    "end": "0001-01-01T02:00:00Z"},
+            participants=[{"name": "Solo", "tz": "UTC"}],
+        )
+        self.assertEqual(solve(req)["slots"][0]["start"],
+                         "0001-01-01T00:00:00Z")
+
+    def test_blocking_minutes_exclude_buffer(self):
+        req = request(
+            window={"start": "2026-12-21T09:00:00Z",
+                    "end": "2026-12-21T12:00:00Z"},
+            duration_minutes=180,
+            buffer_minutes=60,
+            participants=[{
+                "name": "Solo", "tz": "UTC",
+                "busy": [{"start": "2026-12-21T10:00:00Z",
+                          "end": "2026-12-21T11:00:00Z"}],
+            }],
+        )
+        near = solve(req)["near_miss"]
+        self.assertEqual(near["blocking"][0]["busy_minutes_in_window"], 60)
+
+    def test_unreal_offsets_refused(self):
+        for offset in ("-13:00", "-14:00", "-00:00"):
+            req = request()
+            req["window"]["start"] = f"2026-12-21T00:00:00{offset}"
+            with self.assertRaises(SlotwiseError):
+                solve(req)

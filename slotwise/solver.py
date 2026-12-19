@@ -112,10 +112,21 @@ def _has_offset(value):
     return "+" in tail or "-" in tail
 
 
-def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path):
+def _approx_bounds(naive, zone):
+    """Widest UTC span a local wall time can resolve to, any policy."""
+    readings = [
+        naive.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+        for fold in (0, 1)
+    ]
+    return min(readings), max(readings)
+
+
+def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
+                    window_start, window_end, buffer_minutes):
     busy = _require_list(
         person.get("busy", []), f"{path}.busy", MAX_BUSY_PER_PERSON, "busy"
     )
+    slack = timedelta(minutes=buffer_minutes)
     intervals = []
     for i, item in enumerate(busy):
         item_path = f"{path}.busy[{i}]"
@@ -126,13 +137,70 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path):
                 raise SlotwiseError(
                     "missing_field", f"{key} is required", f"{item_path}.{key}"
                 )
-        start = _parse_moment(
-            item["start"], zone, gap_policy, ambiguity_policy, f"{item_path}.start"
-        )
-        end = _parse_moment(
-            item["end"], zone, gap_policy, ambiguity_policy, f"{item_path}.end"
-        )
+        raw_start, raw_end = item["start"], item["end"]
+        for raw, key in ((raw_start, "start"), (raw_end, "end")):
+            if not isinstance(raw, str):
+                raise SlotwiseError(
+                    "type_error", "time must be a string", f"{item_path}.{key}"
+                )
+        if all(v.endswith("Z") or _has_offset(v) for v in (raw_start, raw_end)):
+            start = parse_instant(raw_start, f"{item_path}.start")
+            end = parse_instant(raw_end, f"{item_path}.end")
+        else:
+            # Local wall times (a mixed pair resolves each bound by
+            # its own form below).  Decide relevance from the widest
+            # fold readings first: an occurrence wholly outside the
+            # window (buffer included) is clipped without applying
+            # gap/fold policy, exactly like a weekly occurrence.
+            naive = {}
+            approx_lo = approx_hi = None
+            for raw, key in ((raw_start, "start"), (raw_end, "end")):
+                if raw.endswith("Z") or _has_offset(raw):
+                    instant = parse_instant(raw, f"{item_path}.{key}")
+                    naive[key] = instant
+                    lo = hi = instant
+                else:
+                    wall = parse_local(raw, f"{item_path}.{key}")
+                    naive[key] = wall
+                    try:
+                        lo, hi = _approx_bounds(wall, zone)
+                    except OverflowError:
+                        lo, hi = window_start, window_end
+                approx_lo = lo if approx_lo is None else min(approx_lo, lo)
+                approx_hi = hi if approx_hi is None else max(approx_hi, hi)
+            wall_start, wall_end = naive["start"], naive["end"]
+            if (isinstance(wall_start, datetime)
+                    and isinstance(wall_end, datetime)
+                    and wall_start.tzinfo is None
+                    and wall_end.tzinfo is None
+                    and wall_end <= wall_start):
+                raise SlotwiseError(
+                    "invalid_interval",
+                    "busy end must be after start "
+                    "(intervals are never auto-swapped)",
+                    item_path,
+                )
+            try:
+                irrelevant = (
+                    approx_hi + slack <= window_start
+                    or approx_lo - slack >= window_end
+                )
+            except OverflowError:
+                irrelevant = False
+            if irrelevant:
+                continue
+            start = _parse_moment(
+                raw_start, zone, gap_policy, ambiguity_policy,
+                f"{item_path}.start",
+            )
+            end = _parse_moment(
+                raw_end, zone, gap_policy, ambiguity_policy,
+                f"{item_path}.end",
+            )
         if end <= start:
+            # A gap shift can collapse a relevant interval; refuse it
+            # rather than inventing free time.  Wholly outside the
+            # window it was already skipped above.
             raise SlotwiseError(
                 "invalid_interval",
                 "busy end must be after start (intervals are never auto-swapped)",
@@ -140,7 +208,6 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path):
             )
         intervals.append((start, end))
     return intervals
-
 
 def _weekly_rules(person, path):
     weekly = _require_list(
@@ -178,7 +245,8 @@ def _weekly_rules(person, path):
 
 
 def _expand_weekly(rules, zone, window_start, window_end,
-                   gap_policy, ambiguity_policy, budget=MAX_EXPANDED_INTERVALS):
+                   gap_policy, ambiguity_policy, buffer_minutes=0,
+                   budget=MAX_EXPANDED_INTERVALS):
     """Expand weekly wall-clock rules to UTC intervals near the window.
 
     Occurrences are generated per local calendar date, so a 09:00 rule
@@ -229,17 +297,28 @@ def _expand_weekly(rules, zone, window_start, window_end,
             # gap-shifted endpoint lands between its two fold
             # readings, so these bounds need no extra slack.
             try:
-                approx_lo = min(
-                    naive_start.replace(tzinfo=zone, fold=0).astimezone(UTC),
-                    naive_start.replace(tzinfo=zone, fold=1).astimezone(UTC),
-                )
-                approx_hi = max(
-                    naive_end.replace(tzinfo=zone, fold=0).astimezone(UTC),
-                    naive_end.replace(tzinfo=zone, fold=1).astimezone(UTC),
-                )
+                # Both endpoints: a gap shift can move the start
+                # past the end's readings (and vice versa), so the
+                # relevance span covers every reading of both.
+                readings = [
+                    naive.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+                    for naive in (naive_start, naive_end)
+                    for fold in (0, 1)
+                ]
+                approx_lo, approx_hi = min(readings), max(readings)
             except OverflowError:
                 approx_lo, approx_hi = window_start, window_end
-            if approx_hi <= window_start or approx_lo >= window_end:
+            # Buffer can pull an occurrence just outside the window
+            # into it, so relevance includes the buffer reach.
+            slack = timedelta(minutes=buffer_minutes)
+            try:
+                irrelevant = (
+                    approx_hi + slack <= window_start
+                    or approx_lo - slack >= window_end
+                )
+            except OverflowError:
+                irrelevant = False
+            if irrelevant:
                 continue
             start = resolve_local(
                 naive_start, zone, gap_policy, ambiguity_policy, rule_path
@@ -255,7 +334,11 @@ def _expand_weekly(rules, zone, window_start, window_end,
                 # refuse it like a collapsed one-off interval --
                 # unless the collapsed point lies wholly outside
                 # the window, where clipping applies instead.
-                if window_start <= start < window_end or window_start < end <= window_end:
+                collapsed_span_overlaps = (
+                    max(end, window_start) < min(start, window_end)
+                    or (end == start and window_start <= start < window_end)
+                )
+                if collapsed_span_overlaps:
                     raise SlotwiseError(
                         "invalid_interval",
                         "weekly occurrence collapses under the gap policy; "
@@ -359,7 +442,13 @@ def solve(request):
                 f"name must be a string of 1-{MAX_NAME_LENGTH} characters",
                 f"{path}.name",
             )
-        if any(ord(ch) < 0x20 or 0xD800 <= ord(ch) <= 0xDFFF for ch in name):
+        if any(
+            ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F
+            or 0xD800 <= ord(ch) <= 0xDFFF
+            or ord(ch) in (0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+                           0x2066, 0x2067, 0x2068, 0x2069)
+            for ch in name
+        ):
             raise SlotwiseError(
                 "invalid_name", "name contains control characters", f"{path}.name"
             )
@@ -374,11 +463,14 @@ def solve(request):
                 "missing_field", "tz is required", f"{path}.tz"
             )
         zone = load_zone(person["tz"], f"{path}.tz")
-        busy = _busy_intervals(person, zone, gap_policy, ambiguity_policy, path)
+        busy = _busy_intervals(
+            person, zone, gap_policy, ambiguity_policy, path,
+            window_start, window_end, buffer_minutes,
+        )
         rules = _weekly_rules(person, path)
         weekly = _expand_weekly(
             rules, zone, window_start, window_end, gap_policy,
-            ambiguity_policy,
+            ambiguity_policy, buffer_minutes=buffer_minutes,
             budget=MAX_EXPANDED_INTERVALS - total_expanded - len(busy),
         )
         total_expanded += len(busy) + len(weekly)
@@ -389,8 +481,12 @@ def solve(request):
         blocked = merge(clip(
             expand(busy + weekly, buffer_minutes), window_start, window_end
         ))
+        # Near-miss reporting counts actual busy minutes, not the
+        # buffer-inflated blocked span.
+        busy_in_window = merge(clip(busy + weekly, window_start, window_end))
         parsed_people.append(
-            {"name": name, "tz": person["tz"], "zone": zone, "blocked": blocked}
+            {"name": name, "tz": person["tz"], "zone": zone,
+             "blocked": blocked, "busy_in_window": busy_in_window}
         )
 
     everyone_busy = merge(
@@ -479,7 +575,7 @@ def _near_miss(free, parsed_people, duration, granularity,
         reason = "insufficient_common_free_time"
     blockers = []
     for person in parsed_people:
-        minutes = total_minutes(person["blocked"])
+        minutes = total_minutes(person["busy_in_window"])
         if minutes > 0:
             blockers.append(
                 {"name": person["name"], "busy_minutes_in_window": _tidy(minutes)}

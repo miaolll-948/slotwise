@@ -79,7 +79,11 @@ def parse_instant(value, path=None):
         return naive.replace(tzinfo=UTC)
     sign = 1 if offset[0] == "+" else -1
     off_h, off_m = int(offset[1:3]), int(offset[4:6])
-    if off_m > 59 or off_h > 14 or (off_h == 14 and off_m > 0):
+    if (off_m > 59 or off_h > 14 or (off_h == 14 and off_m > 0)
+            or (sign < 0 and off_h > 12)
+            or (sign < 0 and off_h == 0 and off_m == 0)):
+        # Real offsets run -12:00..+14:00; -00:00 means "unknown
+        # local offset" in RFC 3339, which is not an instant.
         raise SlotwiseError(
             "invalid_offset", "UTC offset outside the real-world range", path
         )
@@ -224,11 +228,12 @@ def _resolve_local(naive, zone, gap_policy, ambiguity_policy, path=None):
 def format_instant(moment):
     """Format an aware UTC datetime as ``...Z`` with needed precision."""
     moment = moment.astimezone(UTC)
+    # Manual formatting: strftime %Y does not zero-pad years below
+    # 1000 on every platform, and our own parser requires 4 digits.
+    text = (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}"
+            f"T{moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}")
     if moment.microsecond:
-        text = moment.strftime("%Y-%m-%dT%H:%M:%S.%f")
-        text = text.rstrip("0")
-    else:
-        text = moment.strftime("%Y-%m-%dT%H:%M:%S")
+        text += (".%06d" % moment.microsecond).rstrip("0")
     return text + "Z"
 
 
@@ -250,7 +255,8 @@ def format_local(moment, zone):
     suffix = f"{sign}{hours:02d}:{minutes:02d}"
     if seconds:
         suffix += f":{seconds:02d}"
-    base = local.strftime("%Y-%m-%dT%H:%M:%S")
+    base = (f"{local.year:04d}-{local.month:02d}-{local.day:02d}"
+            f"T{local.hour:02d}:{local.minute:02d}:{local.second:02d}")
     if local.microsecond:
         base += (".%06d" % local.microsecond).rstrip("0")
     return base + suffix
