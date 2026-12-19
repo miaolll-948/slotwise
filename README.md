@@ -171,7 +171,8 @@ for them come from the system tz database as-is.
   cross-checks the interval algebra on hundreds of seeded random cases;
   the fast path must agree with the dumb path, exactly.
 - **Standard library only**, so a clean checkout runs anywhere Python
-  does. Deterministic output: same input, byte-identical JSON.
+  and an IANA tz database are available (see the Windows note above).
+  Deterministic output: same input, byte-identical JSON.
 
 ## AI tools
 
