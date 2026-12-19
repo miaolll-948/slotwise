@@ -1,27 +1,38 @@
-# Slotwise
+# Slotwise — Correctness First for Cross-Time-Zone Scheduling
 
 **Discipline: Precision** — Code Olympics Winter Championship 2026.
 
-Slotwise finds meeting times that survive time zones. Give it a search
-window, a duration, and each participant's busy intervals (one-off and
-weekly, in their own time zone); it returns the earliest common free
-slots, rendered in every participant's local time. When no slot exists,
-it explains why: the longest common free stretch, the longest stretch
-usable after granularity alignment, how many minutes are missing, and
-who blocks the window most.
+Slotwise is a deterministic, fail-explicit meeting-slot solver that finds the earliest valid overlap across one-time and recurring availability in multiple time zones, with explicit handling of DST transitions, calendar boundaries, malformed input, and explainable near-misses.
 
-The hard part is not finding a gap — it is being *right* about time:
-local times that never happened (spring-forward gaps), local times that
-happened twice (fall-back folds), half-hour DST shifts, leap years,
-leap seconds, and hostile JSON. Slotwise makes those declared policies
-covered by tests, and refuses — with a structured error naming the
-field — anything it cannot interpret exactly. It does not guess,
-silently truncate, or silently drop a busy block.
+It is a verifiable temporal constraint solver, not a permissive
+scheduling tool. Give it a search window, a duration, and each
+participant's busy intervals (one-time and weekly, in their own time
+zone); it returns the earliest common free slots, rendered in every
+participant's local time. When no slot exists, it explains why: the
+longest common free stretch, the longest stretch usable after
+granularity alignment, how many minutes are missing, and who blocks
+the window most.
+
+Three commitments define the design:
+
+- **Explicit semantic boundaries.** Nonexistent local times
+  (spring-forward gaps), repeated local times (fall-back folds),
+  half-hour DST shifts, leap years, and calendar edges each have a
+  documented policy below — not an implicit default.
+- **Fail-explicit input handling.** Ambiguous, malformed, or
+  unsupported input within the documented input contract is refused
+  with a structured error naming the field. Slotwise does not guess,
+  silently normalize, silently truncate, or silently drop a busy
+  block.
+- **Repeatable test evidence.** Key behaviours are covered by the
+  test suite in `tests/`, including a brute-force oracle cross-check
+  and hostile-input cases, so judges can re-run the evidence with one
+  command and attack it with inputs beyond the examples.
 
 Slotwise has no working-hours or preference model by design: it is a
 pure busy-interval solver. Encode nights and weekends as `weekly` busy
 time. That is why a slot can be 22:15 for the participant in Shanghai;
-the arithmetic is exact, the social judgement is yours.
+the interval arithmetic follows the policies below; the social judgement is yours.
 
 **Demo:** open [`demo.html`](demo.html) for three worked examples with
 CLI-generated output: a three-zone team, the same 17:00 New York rule
@@ -31,8 +42,13 @@ no-slot `near_miss` explanation.
 ## Run it
 
 Run from the repository root. Requires Python 3.9+ (standard library
-only). On Windows, install the `tzdata` package so `zoneinfo` has a
-time zone database (`pip install tzdata`); Linux and macOS ship one.
+only for code). Time zone rules are not bundled with the standard
+library: `zoneinfo` reads the system IANA tz database, or the
+`tzdata` package where no system database is available — on Windows,
+install it (`pip install tzdata`); Linux and macOS normally ship a
+system database. Results therefore depend on the installed tzdb
+version: the same input is byte-identical on the same tzdb, and a
+tzdb update that changes a zone's rules can change the answer.
 On Windows, replace `python3` with `py` if that is how Python is
 installed.
 
@@ -106,9 +122,10 @@ regressions from independent hostile review.
 
 - Busy `start` / `end`: either an instant with offset/`Z`, or a local
   wall time (`2026-12-21T09:00`) read in the participant's `tz`.
-- `weekly`: recurring local wall-clock busy time. A weekly 09:00 in
-  New York stays 09:00 local across a DST change; its UTC instant
-  shifts. Overnight weekly spans are not supported (`end` must be
+- `weekly`: recurring local wall-clock busy time, expanded per local
+  calendar date. A weekly 09:00 in New York stays 09:00 local across
+  a DST change; its UTC instant shifts. It does not keep a fixed UTC
+  time. Overnight weekly spans are not supported (`end` must be
   after `start` on the same local day).
 
 ## Output format
@@ -143,7 +160,7 @@ the aligned stretch a slot could actually use), `window_minutes`, and
 | Local time in a DST gap (never happened) | `gap_policy`: `reject` (default), `shift_forward` / `shift_backward` by the exact gap length |
 | Weekly occurrence collapsed by a gap shift (e.g. 02:30–03:30 shifted forward to 03:30–03:30) | Refused as `invalid_interval` when it falls inside the window; never silently dropped |
 | Local time in a DST fold (happened twice) | `ambiguity_policy`: `reject` (default), `earlier`, `later` |
-| Leap second `23:59:60` | Rejected; never rolled into the next minute |
+| Leap second `23:59:60` | Rejected explicitly; leap seconds are not treated as ordinary `datetime` values and are never rolled into the next minute |
 | `2026-02-29`, month 13, `24:00`, offset `+24:00` | Rejected |
 | Naive window bounds, unknown fields, duplicate JSON keys, `NaN`/`Infinity`, booleans as numbers, numeric strings, trailing whitespace/newlines in time strings | Rejected; no implicit conversion |
 | Busy interval with `end <= start` | Rejected; never auto-swapped |
@@ -155,7 +172,8 @@ the aligned stretch a slot could actually use), `window_minutes`, and
 Not handled, by declaration: monthly/yearly recurrence, overnight
 weekly spans, sub-minute durations, and natural-language dates.
 Historical dates before 1970 are accepted by the parser; zone rules
-for them come from the system tz database as-is.
+for them come from the installed IANA tz database as-is, so they
+inherit that database's version and coverage.
 
 ## Design decisions
 
@@ -170,9 +188,11 @@ for them come from the system tz database as-is.
 - **An oracle in the test suite.** A brute-force minute-grid solver
   cross-checks the interval algebra on hundreds of seeded random cases;
   the fast path must agree with the dumb path, exactly.
-- **Standard library only**, so a clean checkout runs anywhere Python
-  and an IANA tz database are available (see the Windows note above).
-  Deterministic output: same input, byte-identical JSON.
+- **Standard library only** for code, so a clean checkout runs
+  anywhere Python and an IANA tz database are available (see the
+  tzdb note above). Deterministic output for a fixed tzdb version:
+  same input, byte-identical JSON; a tzdb update can legitimately
+  change results for zones whose rules changed.
 
 ## AI tools
 
