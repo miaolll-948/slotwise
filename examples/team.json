@@ -1,0 +1,18 @@
+{
+  "window": {"start": "2026-12-21T00:00:00Z", "end": "2026-12-23T00:00:00Z"},
+  "duration_minutes": 60,
+  "granularity_minutes": 15,
+  "buffer_minutes": 10,
+  "max_results": 5,
+  "participants": [
+    {"name": "Ana", "tz": "America/New_York",
+     "busy": [{"start": "2026-12-21T00:00", "end": "2026-12-21T09:00"}],
+     "weekly": [{"weekday": "MO", "start": "13:00", "end": "14:00"}]},
+    {"name": "Bo", "tz": "Asia/Shanghai",
+     "busy": [{"start": "2026-12-21T00:00", "end": "2026-12-21T18:00"}],
+     "weekly": []},
+    {"name": "Cy", "tz": "Europe/Berlin",
+     "busy": [{"start": "2026-12-21T00:00", "end": "2026-12-21T15:00"}],
+     "weekly": []}
+  ]
+}

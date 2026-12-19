@@ -1,0 +1,14 @@
+{
+  "window": {"start": "2026-03-06T21:00:00Z", "end": "2026-03-09T23:00:00Z"},
+  "duration_minutes": 60,
+  "max_results": 2,
+  "participants": [
+    {"name": "Ana", "tz": "America/New_York", "busy": [],
+     "weekly": [{"weekday": "MO", "start": "09:00", "end": "17:00"},
+                {"weekday": "FR", "start": "09:00", "end": "17:00"}]},
+    {"name": "Bo", "tz": "UTC",
+     "busy": [{"start": "2026-03-06T23:00:00Z",
+               "end": "2026-03-09T21:00:00Z"}],
+     "weekly": []}
+  ]
+}

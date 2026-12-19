@@ -1,0 +1,230 @@
+"""Regressions from the second hostile-review round.
+
+Each test names the failure it pins: a traceback, a silently dropped
+busy block, or an explanation that contradicted itself.
+"""
+
+import json
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+from slotwise import SlotwiseError, solve
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def request(**overrides):
+    req = {
+        "window": {"start": "2026-12-21T00:00:00Z",
+                   "end": "2026-12-22T00:00:00Z"},
+        "duration_minutes": 60,
+        "participants": [{"name": "Ana", "tz": "America/New_York"}],
+    }
+    req.update(overrides)
+    return req
+
+
+class HostileTypesAndText(unittest.TestCase):
+    def test_weekday_must_be_a_string_not_unhashable(self):
+        for bad in ([], {}, 1, None, True):
+            req = request()
+            req["participants"][0]["weekly"] = [
+                {"weekday": bad, "start": "09:00", "end": "10:00"}]
+            with self.assertRaises(SlotwiseError):
+                solve(req)
+
+    def test_unknown_field_with_lone_surrogate_is_encodable(self):
+        req = request()
+        req["\ud800"] = 1
+        with self.assertRaises(SlotwiseError) as caught:
+            solve(req)
+        # Must survive an ASCII stderr, not raise UnicodeEncodeError.
+        json.dumps(caught.exception.to_dict()).encode("ascii")
+
+    def test_error_does_not_echo_unbounded_input(self):
+        req = request()
+        req["x" * 900_000] = 1
+        with self.assertRaises(SlotwiseError) as caught:
+            solve(req)
+        self.assertLess(len(json.dumps(caught.exception.to_dict())), 1000)
+
+    def test_trailing_newline_rejected_everywhere(self):
+        req = request()
+        req["window"]["start"] += "\n"
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+        req = request()
+        req["participants"][0]["busy"] = [
+            {"start": "2026-12-21T09:00\n", "end": "2026-12-21T10:00"}]
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+        req = request()
+        req["participants"][0]["weekly"] = [
+            {"weekday": "MO", "start": "09:00\n", "end": "10:00"}]
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+        req = request()
+        req["participants"][0]["tz"] = "UTC\n"
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+
+
+class CalendarEdges(unittest.TestCase):
+    def test_year_9999_alignment_overflow_is_an_answer(self):
+        req = request(
+            window={"start": "9999-12-31T20:00:00Z",
+                    "end": "9999-12-31T23:59:59Z"},
+            granularity_minutes=1440,
+            participants=[{"name": "Solo", "tz": "UTC"}],
+        )
+        result = solve(req)
+        self.assertEqual(result["slots"], [])
+        self.assertIn("near_miss", result)
+
+    def test_year_9999_exact_fit_still_solves(self):
+        req = request(
+            window={"start": "9999-12-31T22:00:00Z",
+                    "end": "9999-12-31T23:00:00Z"},
+            participants=[{"name": "Solo", "tz": "UTC"}],
+        )
+        self.assertEqual(solve(req)["slots"][0]["end"],
+                         "9999-12-31T23:00:00Z")
+
+
+class WeeklyGapHandling(unittest.TestCase):
+    def gap_request(self, window, policy="reject"):
+        # Sunday 2026-03-08: New York springs forward 02:00 -> 03:00.
+        return request(
+            window=window,
+            gap_policy=policy,
+            participants=[{
+                "name": "Ana", "tz": "America/New_York",
+                "weekly": [{"weekday": "SU", "start": "02:30",
+                            "end": "03:30"}],
+            }],
+        )
+
+    def test_weekly_gap_outside_window_is_clipped_not_an_error(self):
+        # The gap occurrence is ~06:30-08:30Z on Mar 8; this window
+        # starts the next day, within the old one-day slack.
+        result = solve(self.gap_request(
+            {"start": "2026-03-09T00:00:00Z",
+             "end": "2026-03-09T12:00:00Z"}))
+        self.assertTrue(result["slots"])
+
+    def test_weekly_collapsed_by_shift_forward_is_refused(self):
+        # 02:30-03:30 shifted forward collapses to 03:30-03:30.
+        with self.assertRaises(SlotwiseError) as caught:
+            solve(self.gap_request(
+                {"start": "2026-03-08T00:00:00Z",
+                 "end": "2026-03-09T00:00:00Z"},
+                policy="shift_forward"))
+        self.assertEqual(caught.exception.code, "invalid_interval")
+
+    def test_weekly_shift_backward_through_solve(self):
+        result = solve(self.gap_request(
+            {"start": "2026-03-08T00:00:00Z",
+             "end": "2026-03-08T12:00:00Z"},
+            policy="shift_backward"))
+        # Busy becomes 01:30 EST - 03:30 EDT = 06:30-07:30Z, so the
+        # 05:00Z slot fits and 06:00Z does not.
+        starts = [s["start"] for s in result["slots"]]
+        self.assertIn("2026-03-08T05:00:00Z", starts)
+        self.assertNotIn("2026-03-08T06:00:00Z", starts)
+
+
+class AmbiguityThroughSolve(unittest.TestCase):
+    def fold_request(self, policy):
+        # Sunday 2026-11-01: 01:30 happens twice in New York.
+        return request(
+            window={"start": "2026-11-01T00:00:00Z",
+                    "end": "2026-11-01T12:00:00Z"},
+            ambiguity_policy=policy,
+            participants=[{
+                "name": "Ana", "tz": "America/New_York",
+                "busy": [{"start": "2026-11-01T01:30",
+                          "end": "2026-11-01T02:30"}],
+            }],
+        )
+
+    def test_earlier_and_later_differ(self):
+        earlier = solve(self.fold_request("earlier"))["slots"]
+        later = solve(self.fold_request("later"))["slots"]
+        # Earlier reading: busy 05:30-07:30Z. Later: 06:30-07:30Z.
+        self.assertNotIn("2026-11-01T05:00:00Z",
+                         [s["start"] for s in earlier])
+        self.assertIn("2026-11-01T05:00:00Z",
+                      [s["start"] for s in later])
+
+
+class NearMissExplanation(unittest.TestCase):
+    def test_alignment_shortfall_is_not_zero_missing(self):
+        req = request(
+            window={"start": "2026-12-21T14:07:00Z",
+                    "end": "2026-12-21T15:07:00Z"},
+            granularity_minutes=15,
+            participants=[{"name": "Solo", "tz": "UTC"}],
+        )
+        near = solve(req)["near_miss"]
+        self.assertEqual(near["longest_common_free_minutes"], 60)
+        self.assertEqual(near["longest_aligned_free_minutes"], 52)
+        self.assertEqual(near["missing_minutes"], 8)
+        self.assertEqual(near["reason"], "granularity_alignment")
+
+
+class LimitsAndExamples(unittest.TestCase):
+    def test_busy_and_weekly_limits_refused(self):
+        req = request()
+        req["participants"][0]["busy"] = [
+            {"start": "2026-12-21T09:00", "end": "2026-12-21T10:00"}
+        ] * 5001
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+        req = request()
+        req["participants"][0]["weekly"] = [
+            {"weekday": "MO", "start": "09:00", "end": "10:00"}
+        ] * 51
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+
+    def test_expansion_bomb_refused_before_resolving(self):
+        req = request(
+            window={"start": "2026-01-01T00:00:00Z",
+                    "end": "2027-01-01T00:00:00Z"},
+            participants=[
+                {"name": f"P{i}", "tz": "UTC",
+                 "weekly": [{"weekday": day, "start": "09:00",
+                             "end": "10:00"}
+                            for day in
+                            ("MO", "TU", "WE", "TH", "FR", "SA", "SU")] * 7}
+                for i in range(50)
+            ],
+        )
+        started = time.monotonic()
+        with self.assertRaises(SlotwiseError):
+            solve(req)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_every_example_solves(self):
+        for path in sorted((ROOT / "examples").glob("*.json")):
+            with self.subTest(example=path.name):
+                result = solve(json.loads(path.read_text()))
+                self.assertIn("slots", result)
+
+    def test_stdin_round_trip(self):
+        payload = json.dumps(request(
+            participants=[{"name": "Solo", "tz": "UTC"}]))
+        proc = subprocess.run(
+            [sys.executable, "-m", "slotwise", "find", "-"],
+            input=payload, capture_output=True, text=True, cwd=ROOT,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["slots"])
+
+
+if __name__ == "__main__":
+    unittest.main()

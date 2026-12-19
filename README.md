@@ -1,0 +1,187 @@
+# Slotwise
+
+**Discipline: Precision** — Code Olympics Winter Championship 2026.
+
+Slotwise finds meeting times that survive time zones. Give it a search
+window, a duration, and each participant's busy intervals (one-off and
+weekly, in their own time zone); it returns the earliest common free
+slots, rendered in every participant's local time. When no slot exists,
+it explains why: the longest common free stretch, the longest stretch
+usable after granularity alignment, how many minutes are missing, and
+who blocks the window most.
+
+The hard part is not finding a gap — it is being *right* about time:
+local times that never happened (spring-forward gaps), local times that
+happened twice (fall-back folds), half-hour DST shifts, leap years,
+leap seconds, and hostile JSON. Slotwise makes those declared policies
+covered by tests, and refuses — with a structured error naming the
+field — anything it cannot interpret exactly. It does not guess,
+silently truncate, or silently drop a busy block.
+
+Slotwise has no working-hours or preference model by design: it is a
+pure busy-interval solver. Encode nights and weekends as `weekly` busy
+time. That is why a slot can be 22:15 for the participant in Shanghai;
+the arithmetic is exact, the social judgement is yours.
+
+**Demo:** open [`demo.html`](demo.html) for three worked examples with
+CLI-generated output: a three-zone team, the same 17:00 New York rule
+landing at 22:00Z before spring-forward and 21:00Z after it, and a
+no-slot `near_miss` explanation.
+
+## Run it
+
+Run from the repository root. Requires Python 3.9+ (standard library
+only). On Windows, install the `tzdata` package so `zoneinfo` has a
+time zone database (`pip install tzdata`); Linux and macOS ship one.
+On Windows, replace `python3` with `py` if that is how Python is
+installed.
+
+```sh
+python3 -m slotwise find examples/team.json
+python3 -m slotwise find examples/dst-week.json
+python3 -m slotwise find examples/no-slot.json
+python3 -m slotwise demo
+cat examples/team.json | python3 -m slotwise find -
+```
+
+Expected first slot for `examples/team.json`:
+
+```json
+{"start": "2026-12-21T14:15:00Z", "end": "2026-12-21T15:15:00Z"}
+```
+
+(09:15 in New York, 22:15 in Shanghai, 15:15 in Berlin; the full
+output renders every slot in every participant's local time.)
+
+Exit codes: `0` solved (including "no slot exists", which is an
+answer), `2` request refused with a structured JSON error on stderr
+(`{"error": {"code": ..., "message": ..., "path": ...}}`), `64` usage
+error. Stdout only ever carries result JSON.
+
+## Test it (one command)
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+Expected: `Ran 71 tests` and `OK`. The suite includes a brute-force
+oracle cross-check, hostile-input fuzzing, DST gap/fold policies,
+calendar-edge cases (years 1 and 9999), expansion-limit checks, and
+regressions from independent hostile review.
+
+## Input format
+
+```json
+{
+  "window": {"start": "2026-12-21T00:00:00Z", "end": "2026-12-23T00:00:00Z"},
+  "duration_minutes": 60,
+  "granularity_minutes": 15,
+  "buffer_minutes": 10,
+  "max_results": 5,
+  "gap_policy": "reject",
+  "ambiguity_policy": "reject",
+  "participants": [
+    {"name": "Ana", "tz": "America/New_York",
+     "busy": [{"start": "2026-12-21T09:00", "end": "2026-12-21T12:00"}],
+     "weekly": [{"weekday": "MO", "start": "13:00", "end": "14:00"}]},
+    {"name": "Bo", "tz": "Asia/Shanghai", "busy": [], "weekly": []}
+  ]
+}
+```
+
+| Field | Required | Default | Range / rule |
+|---|---|---|---|
+| `window.start`, `window.end` | yes | — | instants with explicit offset or `Z`; end after start; window at most 366 days |
+| `duration_minutes` | yes | — | integer 1–10080 |
+| `granularity_minutes` | no | 15 | integer 1–1440; candidate starts align to this grid since the Unix epoch (UTC) |
+| `buffer_minutes` | no | 0 | integer 0–1440; expands every busy interval on both sides |
+| `max_results` | no | 10 | integer 1–100; returned slots do not overlap each other |
+| `gap_policy` | no | `reject` | `reject`, `shift_forward`, `shift_backward` |
+| `ambiguity_policy` | no | `reject` | `reject`, `earlier`, `later` |
+| `participants` | yes | — | 1–50 people |
+| `participants[].name` | yes | — | string, 1–64 chars, no control characters, unique |
+| `participants[].tz` | yes | — | IANA zone name such as `Europe/Berlin` (not a fixed offset) |
+| `participants[].busy` | no | `[]` | at most 5000 intervals |
+| `participants[].weekly` | no | `[]` | at most 50 rules; `weekday` is `MO`..`SU`, times are `HH:MM` |
+
+- Busy `start` / `end`: either an instant with offset/`Z`, or a local
+  wall time (`2026-12-21T09:00`) read in the participant's `tz`.
+- `weekly`: recurring local wall-clock busy time. A weekly 09:00 in
+  New York stays 09:00 local across a DST change; its UTC instant
+  shifts. Overnight weekly spans are not supported (`end` must be
+  after `start` on the same local day).
+
+## Output format
+
+```json
+{
+  "slots": [
+    {
+      "start": "2026-12-21T14:15:00Z",
+      "end": "2026-12-21T15:15:00Z",
+      "local": {
+        "Ana": {"tz": "America/New_York",
+                "start": "2026-12-21T09:15:00-05:00",
+                "end": "2026-12-21T10:15:00-05:00"}
+      }
+    }
+  ]
+}
+```
+
+When `slots` is empty, a `near_miss` object is added with `reason`
+(`no_common_free_time`, `insufficient_common_free_time`, or
+`granularity_alignment`), `longest_common_free_minutes`,
+`longest_aligned_free_minutes`, `missing_minutes` (measured against
+the aligned stretch a slot could actually use), `window_minutes`, and
+`blocking` (per-person busy minutes inside the window, worst first).
+
+## Declared policies
+
+| Case | Policy |
+|---|---|
+| Local time in a DST gap (never happened) | `gap_policy`: `reject` (default), `shift_forward` / `shift_backward` by the exact gap length |
+| Weekly occurrence collapsed by a gap shift (e.g. 02:30–03:30 shifted forward to 03:30–03:30) | Refused as `invalid_interval` when it falls inside the window; never silently dropped |
+| Local time in a DST fold (happened twice) | `ambiguity_policy`: `reject` (default), `earlier`, `later` |
+| Leap second `23:59:60` | Rejected; never rolled into the next minute |
+| `2026-02-29`, month 13, `24:00`, offset `+24:00` | Rejected |
+| Naive window bounds, unknown fields, duplicate JSON keys, `NaN`/`Infinity`, booleans as numbers, numeric strings, trailing whitespace/newlines in time strings | Rejected; no implicit conversion |
+| Busy interval with `end <= start` | Rejected; never auto-swapped |
+| Busy or weekly occurrence wholly outside the window | Clipped/skipped, not an error — including a DST-gap occurrence outside the window |
+| No common slot | Not an error: empty `slots` plus a `near_miss` explanation |
+| Oversized input | Refused before solving: >1 MiB body, >50 participants, >5000 busy or >50 weekly rules per person, window >366 days, >100000 expanded intervals (expansion bombs are rejected from a lower-bound count before any occurrence is resolved) |
+| Error messages | Bounded and escaped: caller-supplied field names are never echoed unbounded, and errors stay encodable on an ASCII stderr |
+
+Not handled, by declaration: monthly/yearly recurrence, overnight
+weekly spans, sub-minute durations, and natural-language dates.
+Historical dates before 1970 are accepted by the parser; zone rules
+for them come from the system tz database as-is.
+
+## Design decisions
+
+- **Half-open intervals** `[start, end)` everywhere, so back-to-back
+  meetings neither overlap nor leave phantom gaps.
+- **UTC inside, local at the edges.** All algebra happens on UTC
+  instants; local wall times are resolved exactly once, at parse time,
+  under the declared gap/fold policies.
+- **Strictness as a feature.** Unknown keys, duplicate keys, and type
+  confusion are errors with a field path (`participants[1].busy[0].end`),
+  because a silently ignored typo produces a confidently wrong meeting.
+- **An oracle in the test suite.** A brute-force minute-grid solver
+  cross-checks the interval algebra on hundreds of seeded random cases;
+  the fast path must agree with the dumb path, exactly.
+- **Standard library only**, so a clean checkout runs anywhere Python
+  does. Deterministic output: same input, byte-identical JSON.
+
+## AI tools
+
+Built with an AI coding assistant (Muse) during the 72-hour window:
+the assistant drafted the implementation and tests from a written
+specification, and separate AI reviewers were used to attack the
+design with hostile-input checklists before and during the build.
+Review findings were fixed and pinned as regression tests in
+`tests/test_regressions.py`.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
