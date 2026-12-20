@@ -84,6 +84,7 @@ def parse_instant(value, path=None):
     off_h, off_m = int(offset[1:3]), int(offset[4:6])
     if (off_m > 59 or off_h > 14 or (off_h == 14 and off_m > 0)
             or (sign < 0 and off_h > 12)
+            or (sign < 0 and off_h == 12 and off_m > 0)
             or (sign < 0 and off_h == 0 and off_m == 0)):
         # Real offsets run -12:00..+14:00; -00:00 means "unknown
         # local offset" in RFC 3339, which is not an instant.

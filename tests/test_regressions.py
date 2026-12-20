@@ -467,3 +467,37 @@ class HostileRoundThree(unittest.TestCase):
         self.assertEqual(err.to_dict(),
                          {"code": "invalid_json", "message": "nope",
                           "path": None})
+
+
+class HostileRoundFour(unittest.TestCase):
+    def test_negative_offset_below_real_world_range_refused(self):
+        # -12:01..-12:59 slipped past the -12:00 floor while +14:01
+        # was refused; the declared range is -12:00..+14:00.
+        for offset in ("-12:01", "-12:59", "-13:00"):
+            req = request(participants=[{
+                "name": "Ana", "tz": "UTC",
+                "busy": [{"start": f"2026-12-21T09:00{offset}",
+                          "end": f"2026-12-21T10:00{offset}"}]}])
+            with self.assertRaises(SlotwiseError, msg=offset):
+                solve(req)
+
+    def test_dst_cross_boundary_busy_minutes_are_absolute(self):
+        # Spring-forward 01:00-04:00 wall is 2 absolute hours;
+        # fall-back 00:00-03:00 wall is 4. Wall-clock subtraction
+        # would report 3 for both.
+        cases = [
+            ({"start": "2026-03-08T06:00:00Z",
+              "end": "2026-03-08T08:00:00Z"},
+             "2026-03-08T01:00", "2026-03-08T04:00", 120),
+            ({"start": "2026-11-01T04:00:00Z",
+              "end": "2026-11-01T08:00:00Z"},
+             "2026-11-01T00:00", "2026-11-01T03:00", 240),
+        ]
+        for window, start, end, minutes in cases:
+            req = request(
+                window=window, duration_minutes=600,
+                participants=[{"name": "Ana", "tz": "America/New_York",
+                               "busy": [{"start": start, "end": end}]}])
+            blocking = solve(req)["near_miss"]["blocking"]
+            self.assertEqual(blocking, [{"name": "Ana",
+                                         "busy_minutes_in_window": minutes}])

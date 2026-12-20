@@ -85,7 +85,7 @@ stdout). Stdout only ever carries result JSON.
 python3 -m unittest discover -s tests
 ```
 
-Expected: `Ran 87 tests` and `OK`. The suite includes a brute-force
+Expected: `Ran 89 tests` and `OK`. The suite includes a brute-force
 oracle cross-check, hostile-input fuzzing, DST gap/fold policies,
 calendar-edge cases (years 1 and 9999), expansion-limit checks, and
 regressions from independent hostile review.
