@@ -21,8 +21,9 @@ def _no_duplicates(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
+            # SlotwiseError bounds and escapes the key in the message.
             raise SlotwiseError(
-                "duplicate_key", "duplicate JSON key"
+                "duplicate_key", f"duplicate JSON key: {key}"
             )
         obj[key] = value
     return obj
@@ -96,6 +97,12 @@ def decode_request(raw):
         )
     except SlotwiseError:
         raise
+    except json.JSONDecodeError as exc:
+        raise SlotwiseError(
+            "invalid_json",
+            f"request is not valid JSON "
+            f"(line {exc.lineno}, column {exc.colno})",
+        ) from None
     except (ValueError, RecursionError):
         raise SlotwiseError(
             "invalid_json", "request is not valid JSON"

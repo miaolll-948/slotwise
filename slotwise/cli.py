@@ -2,8 +2,9 @@
 
 Exit codes: 0 = solved (including "no slot exists", which is an
 answer, not a failure); 2 = the request was refused, with a structured
-JSON error on stderr; 64 = usage error. Stdout only ever carries the
-result JSON, so the CLI pipes cleanly into other tools.
+JSON error on stderr; 64 = usage error; 1 = the result could not be
+written (for example a full disk behind stdout). Stdout only ever
+carries the result JSON, so the CLI pipes cleanly into other tools.
 """
 
 import json
@@ -48,11 +49,21 @@ DEMO_REQUEST = {
 
 def _emit(payload, stream):
     stream.write(json.dumps(payload, indent=2, ensure_ascii=True) + "\n")
+    # Flush inside main's error handling: a buffered write that only
+    # fails at interpreter shutdown would surface as "Exception
+    # ignored" with exit code 120, outside the documented contract.
+    stream.flush()
 
 
 def _read_input(source):
     if source == "-":
-        return sys.stdin.buffer.read(MAX_BODY_BYTES + 1)
+        try:
+            return sys.stdin.buffer.read(MAX_BODY_BYTES + 1)
+        except OSError as exc:
+            raise SlotwiseError(
+                "unreadable_input",
+                f"cannot read request from stdin: {exc.strerror or exc}",
+            ) from None
     try:
         with open(source, "rb") as handle:
             return handle.read(MAX_BODY_BYTES + 1)
@@ -60,6 +71,26 @@ def _read_input(source):
         raise SlotwiseError(
             "unreadable_input", f"cannot read request file: {exc.strerror or exc}"
         ) from None
+
+
+def _silence_streams():
+    """Point stdout/stderr at /dev/null after a write failure.
+
+    Buffered output that failed to flush is retried by the
+    interpreter at shutdown, which reports "Exception ignored" and
+    exits 120 -- outside the documented exit codes.  Redirecting the
+    fds makes that final flush succeed harmlessly.
+    """
+    try:
+        import os
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                os.dup2(devnull, stream.fileno())
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
 
 
 def main(argv=None):
@@ -73,14 +104,20 @@ def main(argv=None):
             _emit(solve(request), sys.stdout)
             return 0
         sys.stderr.write(USAGE)
+        sys.stderr.flush()
         return 64
     except SlotwiseError as exc:
-        _emit({"error": exc.to_dict()}, sys.stderr)
+        try:
+            _emit({"error": exc.to_dict()}, sys.stderr)
+        except OSError:
+            _silence_streams()
+            return 1
         return 2
     except BrokenPipeError:
         # The reader went away; that is not a solver failure.
-        try:
-            sys.stdout.close()
-        except OSError:
-            pass
+        _silence_streams()
         return 0
+    except OSError:
+        # The result could not be written (full disk, closed fd).
+        _silence_streams()
+        return 1

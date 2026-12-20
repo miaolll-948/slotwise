@@ -34,10 +34,12 @@ pure busy-interval solver. Encode nights and weekends as `weekly` busy
 time. That is why a slot can be 22:15 for the participant in Shanghai;
 the interval arithmetic follows the policies below; the social judgement is yours.
 
-**Demo:** open [`demo.html`](demo.html) for three worked examples with
-CLI-generated output: a three-zone team, the same 17:00 New York rule
-landing at 22:00Z before spring-forward and 21:00Z after it, and a
-no-slot `near_miss` explanation.
+**Demo:** open [`demo.html`](demo.html) for three sections of worked
+examples with CLI-generated output: a three-zone team (New York, UTC,
+Tokyo; the input is shown on the page and differs from
+`examples/team.json`), DST gap/fold policies plus a weekly rule
+landing at 22:00Z before spring-forward and 21:00Z after it, hostile
+input refusals, and a no-slot `near_miss` explanation.
 
 ## Run it
 
@@ -71,8 +73,11 @@ output renders every slot in every participant's local time.)
 
 Exit codes: `0` solved (including "no slot exists", which is an
 answer), `2` request refused with a structured JSON error on stderr
-(`{"error": {"code": ..., "message": ..., "path": ...}}`), `64` usage
-error. Stdout only ever carries result JSON.
+(`{"error": {"code": ..., "message": ..., "path": ...}}`; `path` is
+`null` when no field can be named, e.g. a JSON syntax error, which
+instead carries line and column in the message), `64` usage error,
+`1` the result could not be written (e.g. a full disk behind
+stdout). Stdout only ever carries result JSON.
 
 ## Test it (one command)
 
@@ -80,7 +85,7 @@ error. Stdout only ever carries result JSON.
 python3 -m unittest discover -s tests
 ```
 
-Expected: `Ran 77 tests` and `OK`. The suite includes a brute-force
+Expected: `Ran 87 tests` and `OK`. The suite includes a brute-force
 oracle cross-check, hostile-input fuzzing, DST gap/fold policies,
 calendar-edge cases (years 1 and 9999), expansion-limit checks, and
 regressions from independent hostile review.
@@ -115,18 +120,24 @@ regressions from independent hostile review.
 | `gap_policy` | no | `reject` | `reject`, `shift_forward`, `shift_backward` |
 | `ambiguity_policy` | no | `reject` | `reject`, `earlier`, `later` |
 | `participants` | yes | — | 1–50 people |
-| `participants[].name` | yes | — | string, 1–64 chars, no control characters, unique |
-| `participants[].tz` | yes | — | IANA zone name such as `Europe/Berlin` (not a fixed offset) |
+| `participants[].name` | yes | — | string, 1–64 chars, visible, no control/format characters, no leading/trailing whitespace, unique after NFC normalisation |
+| `participants[].tz` | yes | — | IANA zone name such as `Europe/Berlin` (not a bare offset like `+08:00`; `Etc/GMT+8` is an IANA name and is accepted) |
 | `participants[].busy` | no | `[]` | at most 5000 intervals |
 | `participants[].weekly` | no | `[]` | at most 50 rules; `weekday` is `MO`..`SU`, times are `HH:MM` |
 
 - Busy `start` / `end`: either an instant with offset/`Z`, or a local
   wall time (`2026-12-21T09:00`) read in the participant's `tz`.
+  Seconds and microseconds are optional on instants and local times
+  (`...T09:00:30.5`); durations and granularity stay whole minutes.
+  Offsets must lie in the real-world range `-12:00`..`+14:00`, and
+  `-00:00` (RFC 3339 "unknown offset") is refused.
 - `weekly`: recurring local wall-clock busy time, expanded per local
   calendar date. A weekly 09:00 in New York stays 09:00 local across
   a DST change; its UTC instant shifts. It does not keep a fixed UTC
   time. Overnight weekly spans are not supported (`end` must be
-  after `start` on the same local day).
+  after `start` on the same local day, and clock times run
+  `00:00`–`23:59`, so `24:00` is refused). Identical weekly rules
+  for one participant are expanded once.
 
 ## Output format
 
@@ -151,7 +162,14 @@ When `slots` is empty, a `near_miss` object is added with `reason`
 `granularity_alignment`), `longest_common_free_minutes`,
 `longest_aligned_free_minutes`, `missing_minutes` (measured against
 the aligned stretch a slot could actually use), `window_minutes`, and
-`blocking` (per-person busy minutes inside the window, worst first).
+`blocking`: everyone whose busy time, or whose buffer reach, touches
+the window, worst first (ties alphabetical), with
+`busy_minutes_in_window` counting actual busy minutes inside the
+window only — buffer excluded, so a buffer-only blocker reports 0.
+Minute figures can be fractional when busy bounds carry seconds.
+At the calendar edges a slot's local rendering can fall outside
+years 1–9999; it is then reported as the UTC instant plus
+`(local time outside calendar range)` rather than an invented date.
 
 ## Declared policies
 
@@ -163,10 +181,10 @@ the aligned stretch a slot could actually use), `window_minutes`, and
 | Leap second `23:59:60` | Rejected explicitly; leap seconds are not treated as ordinary `datetime` values and are never rolled into the next minute |
 | `2026-02-29`, month 13, `24:00`, offset `+24:00` | Rejected |
 | Naive window bounds, unknown fields, duplicate JSON keys, `NaN`/`Infinity`, booleans as numbers, numeric strings, trailing whitespace/newlines in time strings | Rejected; no implicit conversion |
-| Busy interval with `end <= start` | Rejected; never auto-swapped |
-| Busy or weekly occurrence wholly outside the window | Clipped/skipped, not an error — including a DST-gap occurrence outside the window |
+| Busy interval with `end <= start` | Rejected; never auto-swapped. A pair reversed under every fold reading is rejected even wholly outside the window, in every instant/local format combination |
+| Busy or weekly occurrence wholly outside the window | Clipped/skipped, not an error — including a DST-gap occurrence outside the window, and an interval collapsed by a gap shift whose collapsed span (buffer included) misses the window |
 | No common slot | Not an error: empty `slots` plus a `near_miss` explanation |
-| Oversized input | Refused before solving: >1 MiB body, >50 participants, >5000 busy or >50 weekly rules per person, window >366 days, >100000 expanded intervals (expansion bombs are rejected from a lower-bound count before any occurrence is resolved) |
+| Oversized input | Refused: >1 MiB body, >50 participants, >5000 busy or >50 weekly rules per person, window >366 days, >100000 busy entries plus weekly occurrences counted before clipping (obvious expansion bombs are rejected from a lower-bound count before any occurrence is resolved; near-limit requests are counted exactly during the bounded expansion) |
 | Error messages | Bounded and escaped: caller-supplied field names are never echoed unbounded, and errors stay encodable on an ASCII stderr |
 
 Not handled, by declaration: monthly/yearly recurrence, overnight
@@ -186,8 +204,10 @@ inherit that database's version and coverage.
   confusion are errors with a field path (`participants[1].busy[0].end`),
   because a silently ignored typo produces a confidently wrong meeting.
 - **An oracle in the test suite.** A brute-force minute-grid solver
-  cross-checks the interval algebra on hundreds of seeded random cases;
-  the fast path must agree with the dumb path, exactly.
+  cross-checks the interval algebra on 300 seeded random UTC cases
+  with one-off busy intervals; the fast path must agree with the dumb
+  path, exactly. Weekly, DST and near-miss paths are pinned by
+  targeted tests instead.
 - **Standard library only** for code, so a clean checkout runs
   anywhere Python and an IANA tz database are available (see the
   tzdb note above). Deterministic output for a fixed tzdb version:
@@ -197,8 +217,8 @@ inherit that database's version and coverage.
 ## AI tools
 
 Built with an AI coding assistant (Muse) during the 72-hour window:
-the assistant drafted the implementation and tests from a written
-specification, and separate AI reviewers were used to attack the
+the assistant drafted the implementation and tests, and separate AI
+reviewers were used to attack the
 design with hostile-input checklists before and during the build.
 Review findings were fixed and pinned as regression tests in
 `tests/test_regressions.py`.

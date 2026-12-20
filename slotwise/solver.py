@@ -6,6 +6,7 @@ participants already determine the answer. Partial answers to partly
 broken questions are how wrong meetings get booked.
 """
 
+import unicodedata
 from datetime import date, datetime, time, timedelta
 
 from .errors import SlotwiseError
@@ -112,13 +113,45 @@ def _has_offset(value):
     return "+" in tail or "-" in tail
 
 
+_MIN_INSTANT = datetime.min.replace(tzinfo=UTC)
+_MAX_INSTANT = datetime.max.replace(tzinfo=UTC)
+
+
+def _reading(naive, zone, fold):
+    """One fold reading as a UTC instant, clamped at calendar edges.
+
+    A wall time near year 1 / 9999 can resolve to an instant outside
+    the representable calendar.  Clamping to the nearer edge keeps
+    relevance arithmetic sound (such a reading is certainly before
+    every window, or after every window) instead of forcing the
+    caller to treat it as relevant and then fail resolving it.
+    """
+    try:
+        return naive.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+    except OverflowError:
+        return _MAX_INSTANT if naive.year > 5000 else _MIN_INSTANT
+
+
 def _approx_bounds(naive, zone):
     """Widest UTC span a local wall time can resolve to, any policy."""
-    readings = [
-        naive.replace(tzinfo=zone, fold=fold).astimezone(UTC)
-        for fold in (0, 1)
-    ]
+    readings = [_reading(naive, zone, fold) for fold in (0, 1)]
     return min(readings), max(readings)
+
+
+def _collapsed_touches_window(span_lo, span_hi, slack,
+                              window_start, window_end):
+    """True if a collapsed span, widened by buffer, reaches the window."""
+    try:
+        lo = span_lo - slack
+    except OverflowError:
+        lo = _MIN_INSTANT
+    try:
+        hi = span_hi + slack
+    except OverflowError:
+        hi = _MAX_INSTANT
+    if span_lo == span_hi and not slack:
+        return window_start <= span_lo < window_end
+    return lo < window_end and hi > window_start
 
 
 def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
@@ -143,6 +176,7 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
                 raise SlotwiseError(
                     "type_error", "time must be a string", f"{item_path}.{key}"
                 )
+        collapse_may_clip = False
         if all(v.endswith("Z") or _has_offset(v) for v in (raw_start, raw_end)):
             start = parse_instant(raw_start, f"{item_path}.start")
             end = parse_instant(raw_end, f"{item_path}.end")
@@ -153,6 +187,7 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
             # window (buffer included) is clipped without applying
             # gap/fold policy, exactly like a weekly occurrence.
             naive = {}
+            bounds = {}
             approx_lo = approx_hi = None
             for raw, key in ((raw_start, "start"), (raw_end, "end")):
                 if raw.endswith("Z") or _has_offset(raw):
@@ -162,12 +197,24 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
                 else:
                     wall = parse_local(raw, f"{item_path}.{key}")
                     naive[key] = wall
-                    try:
-                        lo, hi = _approx_bounds(wall, zone)
-                    except OverflowError:
-                        lo, hi = window_start, window_end
+                    lo, hi = _approx_bounds(wall, zone)
+                bounds[key] = (lo, hi)
                 approx_lo = lo if approx_lo is None else min(approx_lo, lo)
                 approx_hi = hi if approx_hi is None else max(approx_hi, hi)
+            # A pair that is reversed under every fold reading is
+            # refused even when it lies wholly outside the window,
+            # in every format combination: clipping decides relevance,
+            # it never launders an end-before-start interval.
+            if (bounds["end"][1] <= bounds["start"][0]
+                    and not (bounds["end"][1] == bounds["start"][0]
+                             and bounds["end"][1]
+                             in (_MIN_INSTANT, _MAX_INSTANT))):
+                raise SlotwiseError(
+                    "invalid_interval",
+                    "busy end must be after start "
+                    "(intervals are never auto-swapped)",
+                    item_path,
+                )
             wall_start, wall_end = naive["start"], naive["end"]
             if (isinstance(wall_start, datetime)
                     and isinstance(wall_end, datetime)
@@ -189,6 +236,7 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
                 irrelevant = False
             if irrelevant:
                 continue
+            collapse_may_clip = True
             start = _parse_moment(
                 raw_start, zone, gap_policy, ambiguity_policy,
                 f"{item_path}.start",
@@ -198,9 +246,16 @@ def _busy_intervals(person, zone, gap_policy, ambiguity_policy, path,
                 f"{item_path}.end",
             )
         if end <= start:
-            # A gap shift can collapse a relevant interval; refuse it
-            # rather than inventing free time.  Wholly outside the
-            # window it was already skipped above.
+            # A gap shift can collapse an interval whose start is in
+            # the gap.  Refuse it when the collapsed span (buffer
+            # included) touches the window, rather than inventing
+            # free time; when the span lies wholly outside, clip it
+            # exactly like a collapsed weekly occurrence.  A pair
+            # reversed under every reading was refused above, and a
+            # reversed instant pair is never clipped.
+            if collapse_may_clip and not _collapsed_touches_window(
+                    end, start, slack, window_start, window_end):
+                continue
             raise SlotwiseError(
                 "invalid_interval",
                 "busy end must be after start (intervals are never auto-swapped)",
@@ -241,7 +296,17 @@ def _weekly_rules(person, path):
                 item_path,
             )
         rules.append((_WEEKDAYS[weekday], start, end, item_path))
-    return rules
+    # Identical rules block identical intervals; expanding each copy
+    # only multiplies work (and the expansion count) without changing
+    # the answer, so keep one of each.
+    seen = set()
+    unique = []
+    for rule in rules:
+        key = rule[:3]
+        if key not in seen:
+            seen.add(key)
+            unique.append(rule)
+    return unique
 
 
 def _expand_weekly(rules, zone, window_start, window_end,
@@ -262,12 +327,21 @@ def _expand_weekly(rules, zone, window_start, window_end,
         return []
     # Local dates that could touch the window, with two days of slack
     # for zone offsets up to +14/-12 and whole-day skips.
+    # Overflow direction matters: a window at the top of the calendar
+    # in a positive-offset zone has local dates past date.max, and
+    # clamping that to date.min would span all of history.
+    def _local_date(moment):
+        try:
+            return moment.astimezone(zone).date()
+        except OverflowError:
+            return date.max if moment.year > 5000 else date.min
+
     try:
-        first_date = window_start.astimezone(zone).date() - timedelta(days=2)
+        first_date = _local_date(window_start) - timedelta(days=2)
     except OverflowError:
         first_date = date.min
     try:
-        last_date = window_end.astimezone(zone).date() + timedelta(days=2)
+        last_date = _local_date(window_end) + timedelta(days=2)
     except OverflowError:
         last_date = date.max
     # Reject expansion bombs before resolving any occurrence.  The
@@ -287,8 +361,15 @@ def _expand_weekly(rules, zone, window_start, window_end,
     for rule in rules:
         by_weekday.setdefault(rule[0], []).append(rule)
     intervals = []
-    day = first_date
-    while day <= last_date:
+    slack = timedelta(minutes=buffer_minutes)
+
+    def consider(day, shift_days):
+        # shift_days != 0 only for occurrences whose local date falls
+        # just outside year 1..9999: the same weekday one week inside
+        # the calendar is resolved instead and moved back by a week,
+        # so an occurrence whose instant lands in the window is not
+        # silently dropped at the calendar edge.
+        shift = timedelta(days=shift_days)
         for weekday, (sh, sm), (eh, em), rule_path in by_weekday.get(day.weekday(), ()):
             naive_start = datetime.combine(day, time(sh, sm))
             naive_end = datetime.combine(day, time(eh, em))
@@ -296,21 +377,23 @@ def _expand_weekly(rules, zone, window_start, window_end,
             # reading misses the window, policy never applies.  A
             # gap-shifted endpoint lands between its two fold
             # readings, so these bounds need no extra slack.
-            try:
-                # Both endpoints: a gap shift can move the start
-                # past the end's readings (and vice versa), so the
-                # relevance span covers every reading of both.
-                readings = [
-                    naive.replace(tzinfo=zone, fold=fold).astimezone(UTC)
-                    for naive in (naive_start, naive_end)
-                    for fold in (0, 1)
-                ]
-                approx_lo, approx_hi = min(readings), max(readings)
-            except OverflowError:
-                approx_lo, approx_hi = window_start, window_end
-            # Buffer can pull an occurrence just outside the window
-            # into it, so relevance includes the buffer reach.
-            slack = timedelta(minutes=buffer_minutes)
+            # Both endpoints: a gap shift can move the start past
+            # the end's readings (and vice versa), so the relevance
+            # span covers every reading of both.  Buffer can pull an
+            # occurrence just outside the window into it, so
+            # relevance includes the buffer reach.
+            readings = []
+            for naive in (naive_start, naive_end):
+                for fold in (0, 1):
+                    reading = _reading(naive, zone, fold)
+                    if shift and reading not in (_MIN_INSTANT, _MAX_INSTANT):
+                        try:
+                            reading = reading - shift
+                        except OverflowError:
+                            reading = (_MAX_INSTANT if shift_days < 0
+                                       else _MIN_INSTANT)
+                    readings.append(reading)
+            approx_lo, approx_hi = min(readings), max(readings)
             try:
                 irrelevant = (
                     approx_hi + slack <= window_start
@@ -326,6 +409,16 @@ def _expand_weekly(rules, zone, window_start, window_end,
             end = resolve_local(
                 naive_end, zone, gap_policy, ambiguity_policy, rule_path
             )
+            if shift:
+                try:
+                    start, end = start - shift, end - shift
+                except OverflowError:
+                    raise SlotwiseError(
+                        "out_of_range",
+                        "weekly occurrence is outside the "
+                        "representable range",
+                        rule_path,
+                    ) from None
             if end <= start:
                 # A gap shift can collapse an occurrence whose start
                 # is in the gap and whose end is after it (e.g.
@@ -334,11 +427,8 @@ def _expand_weekly(rules, zone, window_start, window_end,
                 # refuse it like a collapsed one-off interval --
                 # unless the collapsed point lies wholly outside
                 # the window, where clipping applies instead.
-                collapsed_span_overlaps = (
-                    max(end, window_start) < min(start, window_end)
-                    or (end == start and window_start <= start < window_end)
-                )
-                if collapsed_span_overlaps:
+                if _collapsed_touches_window(
+                        end, start, slack, window_start, window_end):
                     raise SlotwiseError(
                         "invalid_interval",
                         "weekly occurrence collapses under the gap policy; "
@@ -353,9 +443,22 @@ def _expand_weekly(rules, zone, window_start, window_end,
                     "weekly expansion exceeds the interval limit",
                     "participants",
                 )
+    day = first_date
+    while True:
+        consider(day, 0)
         if day == last_date:
             break
         day += timedelta(days=1)
+    # Occurrences on local dates just outside the representable
+    # calendar can still land inside an edge window (a Sunday-night
+    # rule in New York on the last day of year 0, a Saturday rule in
+    # Kiritimati on the first day of year 10000).
+    if first_date == date.min:
+        for back in (2, 1):
+            consider(date.min + timedelta(days=7 - back), 7)
+    if last_date == date.max:
+        for forward in (1, 2):
+            consider(date.max - timedelta(days=7 - forward), -7)
     return intervals
 
 def solve(request):
@@ -445,19 +548,34 @@ def solve(request):
         if any(
             ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F
             or 0xD800 <= ord(ch) <= 0xDFFF
-            or ord(ch) in (0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
-                           0x2066, 0x2067, 0x2068, 0x2069)
+            or ord(ch) in (0x2028, 0x2029, 0xFEFF)
+            or (unicodedata.category(ch) == "Cf"
+                and ord(ch) not in (0x200C, 0x200D))
             for ch in name
         ):
             raise SlotwiseError(
                 "invalid_name", "name contains control characters", f"{path}.name"
             )
-        if name in seen_names:
+        if name != name.strip() or not any(
+                unicodedata.category(ch)[0] in "LNSP" for ch in name):
+            # A name that is only whitespace/invisible marks, or that
+            # differs from another only by edge whitespace, cannot be
+            # told apart in the output it keys.
+            raise SlotwiseError(
+                "invalid_name",
+                "name must contain a visible character and no "
+                "leading or trailing whitespace",
+                f"{path}.name",
+            )
+        # Uniqueness is judged after NFC normalisation, so the same
+        # visible name in composed and decomposed form collides.
+        name_key = unicodedata.normalize("NFC", name)
+        if name_key in seen_names:
             raise SlotwiseError(
                 "duplicate_name", "duplicate participant name",
                 f"{path}.name",
             )
-        seen_names.add(name)
+        seen_names.add(name_key)
         if "tz" not in person:
             raise SlotwiseError(
                 "missing_field", "tz is required", f"{path}.tz"
@@ -576,7 +694,11 @@ def _near_miss(free, parsed_people, duration, granularity,
     blockers = []
     for person in parsed_people:
         minutes = total_minutes(person["busy_in_window"])
-        if minutes > 0:
+        # A participant whose busy time sits outside the window but
+        # whose buffer reaches into it still blocks the slot; list
+        # them (with their actual in-window busy minutes, possibly
+        # 0) instead of reporting an empty blocking list.
+        if minutes > 0 or person["blocked"]:
             blockers.append(
                 {"name": person["name"], "busy_minutes_in_window": _tidy(minutes)}
             )

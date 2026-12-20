@@ -17,6 +17,7 @@ within the real-world range. Anything else is an error, not a guess.
 
 import re
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from zoneinfo import ZoneInfo, available_timezones
 
 from .errors import SlotwiseError
@@ -35,7 +36,9 @@ _TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-.]+)*\Z")
 
 MAX_TIME_STRING = 64
 MAX_TZ_STRING = 64
-_REJECTED_ZONES = {"Factory", "localtime"}
+_REJECTED_ZONES = {"Factory", "localtime", "posixrules", "leapseconds",
+                   "etcetera", "backward", "tzdata.zi"}
+_REJECTED_ZONE_PREFIXES = ("posix/", "right/")
 
 _zones_cache = None
 
@@ -132,7 +135,10 @@ def load_zone(name, path=None):
         raise SlotwiseError("type_error", "tz must be a string", path)
     if len(name) > MAX_TZ_STRING or not _TZ_RE.match(name) or ".." in name:
         raise SlotwiseError("invalid_tz", "not an IANA time zone name", path)
-    if name in _REJECTED_ZONES:
+    if name in _REJECTED_ZONES or name.startswith(_REJECTED_ZONE_PREFIXES):
+        # posix/ and right/ trees duplicate zones (right/ with leap
+        # seconds, which Slotwise rejects elsewhere); they are not
+        # zone names a caller should schedule in.
         raise SlotwiseError("invalid_tz", "not an IANA time zone name", path)
     if _zones_cache is None:
         _zones_cache = available_timezones()
@@ -143,7 +149,14 @@ def load_zone(name, path=None):
             "on Windows install the tzdata package)",
             path,
         )
-    return ZoneInfo(name)
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        # Listed but unloadable (damaged tzdb): refuse structurally
+        # instead of crashing.
+        raise SlotwiseError(
+            "unknown_tz", "time zone could not be loaded", path
+        ) from None
 
 
 def _round_trips(aware, naive):
@@ -183,11 +196,24 @@ def resolve_local(naive, zone, gap_policy, ambiguity_policy, path=None):
     02:30 in a 02:00-03:00 gap shifts forward to 03:30 local.
     """
     try:
-        return _resolve_local(naive, zone, gap_policy, ambiguity_policy, path)
+        return _resolve_cached(naive, zone, gap_policy, ambiguity_policy)
+    except SlotwiseError as exc:
+        if exc.path is None and path is not None:
+            raise SlotwiseError(exc.code, exc.message, path) from None
+        raise
     except OverflowError:
         raise SlotwiseError(
             "out_of_range", "local time is outside the representable range", path
         ) from None
+
+
+@lru_cache(maxsize=65536)
+def _resolve_cached(naive, zone, gap_policy, ambiguity_policy):
+    # Weekly expansion resolves the same wall times for many
+    # participants and duplicate rules; caching keeps a near-limit
+    # expansion from re-deriving every occurrence.  Errors are not
+    # cached by lru_cache, so refusals stay exact.
+    return _resolve_local(naive, zone, gap_policy, ambiguity_policy, None)
 
 
 def _resolve_local(naive, zone, gap_policy, ambiguity_policy, path=None):
